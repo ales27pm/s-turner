@@ -74,6 +74,9 @@ function serviceSettings() {
     port: parsePort(process.env.TURNER_SERVICE_PORT, { name: 'TURNER_SERVICE_PORT' }),
     publicOrigin: parseOrigin(process.env.TURNER_SERVICE_PUBLIC_ORIGIN, { name: 'TURNER_SERVICE_PUBLIC_ORIGIN', fallback: 'https://maisonsturner.ca' }),
     indexable: parseFlag(process.env.TURNER_SERVICE_INDEXABLE, { name: 'TURNER_SERVICE_INDEXABLE', fallback: true }),
+    preview: process.env.TURNER_SERVICE_PREVIEW === undefined
+      ? null
+      : parseFlag(process.env.TURNER_SERVICE_PREVIEW, { name: 'TURNER_SERVICE_PREVIEW' }),
   };
 }
 
@@ -113,6 +116,8 @@ function plist(settings) {
     <string>${escapeXml(values.publicOrigin)}</string>
     <key>TURNER_INDEXABLE</key>
     <string>${values.indexable ? 'true' : 'false'}</string>
+    ${values.preview === null ? '' : `<key>TURNER_PREVIEW</key>
+    <string>${values.preview ? 'true' : 'false'}</string>`}
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -148,6 +153,7 @@ async function install() {
   console.log(`Endpoint: http://${settings.host}:${settings.port}`);
   console.log(`Public origin: ${settings.publicOrigin}`);
   console.log(`Indexable: ${settings.indexable}`);
+  console.log(`Preview override: ${settings.preview === null ? 'auto' : settings.preview}`);
   console.log(`Logs: ${logsDirectory}`);
 }
 

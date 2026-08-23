@@ -12,11 +12,12 @@ const publicOriginArgument = process.argv.find(argument => argument.startsWith('
 const publicOrigin = publicOriginArgument
   ? new URL(publicOriginArgument.slice('--public-origin='.length)).origin
   : baseUrl;
+const productionMode = new URL(publicOrigin).hostname === 'maisonsturner.ca';
 const scratchDir = await mkdtemp(join(tmpdir(), 'turner-check-'));
 const dataDir = join(scratchDir, 'custom-data');
 const adminToken = 'turner-check-admin';
 const fallbackOnly = process.argv.includes('--fallback-only');
-const indexable = !process.argv.includes('--noindex');
+const indexable = productionMode && !process.argv.includes('--noindex');
 const officialSnapshot = JSON.parse(await readFile(new URL('../data/official-content.json', import.meta.url), 'utf8'));
 const crmRequests = [];
 const crmServer = createServer(async (req, res) => {
@@ -49,6 +50,7 @@ const server = spawn(process.execPath, ['server.mjs'], {
     TURNER_FALLBACK_ONLY: fallbackOnly ? '1' : '0',
     TURNER_INDEXABLE: indexable ? '1' : '0',
     TURNER_PUBLIC_ORIGIN: publicOrigin,
+    ...(productionMode ? { TURNER_PREVIEW: 'false' } : {}),
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -138,6 +140,8 @@ try {
   assert(html.includes('<title>Maisons usinées au Québec | Maisons S. Turner</title>'), 'SEO title is missing or incorrect.');
   assert(html.includes(`<link rel="canonical" href="${publicOrigin}/">`), 'Canonical URL does not use the configured public origin.');
   assert(html.includes(`<meta name="robots" content="${indexable ? 'index, follow, max-image-preview:large' : 'noindex, nofollow'}">`), 'Homepage robots metadata does not match TURNER_INDEXABLE.');
+  if (indexable) assert(!response.headers.has('x-robots-tag'), 'Production HTML unexpectedly includes an X-Robots-Tag noindex header.');
+  else assert(response.headers.get('x-robots-tag') === 'noindex, nofollow', 'Preview HTML is missing its X-Robots-Tag protection.');
   assert(html.includes('<meta name="description" content="Découvrez 44 modèles') && !html.includes('Prototype interactif de l’expérience'), 'SEO description is missing or still describes a prototype.');
   assert(html.includes(`<meta property="og:url" content="${publicOrigin}/">`) && html.includes('<meta name="twitter:card" content="summary_large_image">'), 'Open Graph or Twitter metadata is incomplete.');
   assert(!html.includes('href="./styles.css"') && !html.includes("href='./styles.css'"), 'Rendered HTML still requests the obsolete external stylesheet.');
@@ -166,6 +170,13 @@ try {
   assert(html.includes('turner-content-verified-at') && html.includes('politique-de-confidentialite'), 'Official provenance or privacy links are missing.');
   assert(html.includes('srcset="https://maisonsturner.ca/app/uploads/2024/02/athenes-1-540x405.jpg.webp 540w') && html.includes('imagesizes="(max-width: 900px) 100vw, 57vw"'), 'The homepage hero is missing responsive WebP delivery metadata.');
   assert(html.includes('id="catalog-pagination" hidden') && html.includes('href="/modeles/">Voir les 44 fiches'), 'The homepage is missing its complete catalogue link.');
+  assert(html.includes('Des modèles clairs, des inclusions visibles et un accompagnement sans zones grises.'), 'The homepage hero does not communicate the Turner promise clearly.');
+  assert(html.includes('Plans personnalisables') && html.includes('Garantie GCR'), 'The homepage hero is missing verified micro-proof.');
+  assert(html.includes('id="difference-turner"') && html.includes('La différence Turner'), 'The homepage is missing its commercial proof section.');
+  assert(html.includes('href="/prix-maison-usinee-quebec/"'), 'The homepage does not link to the commercial budget guide.');
+  assert(html.includes("target.scrollIntoView({ behavior: 'auto', block: 'start' })"), 'Model-to-contact handoff does not restore the requested anchor after deferred rendering.');
+  assert(html.includes('while (!button && showMore && !showMore.hidden && guard < 5)'), 'Comparison handoff cannot reveal a model beyond the first catalogue window.');
+  assert(html.includes('@media(max-width:440px){.hero-copy h1{font-size:2.95rem}}'), 'The mobile hero title fit guard is missing.');
   if (fallbackOnly) {
     assert(!html.includes('window.TurnerPrototype = {'), 'Fallback-only rendering still includes the primary client.');
     assert(html.includes('ensureFallbackShell') && html.includes('updateFallbackBudget'), 'Fallback-only controls are incomplete.');
@@ -213,14 +224,18 @@ try {
   const robots = await robotsResponse.text();
   assert(robotsResponse.status === 200 && robotsResponse.headers.get('content-type')?.startsWith('text/plain'), 'robots.txt is missing or has the wrong content type.');
   if (indexable) assert(robots.includes('User-agent: *') && robots.includes(`Sitemap: ${publicOrigin}/sitemap.xml`), 'robots.txt does not advertise the configured sitemap.');
-  else assert(robots === 'User-agent: *\nDisallow: /\n', 'robots.txt does not block indexing in preview mode.');
+  else assert(robots === 'User-agent: *\nAllow: /\n' && !robots.includes('Sitemap:'), 'robots.txt does not allow preview audits or still advertises a preview sitemap.');
 
   const sitemapResponse = await fetch(`${baseUrl}/sitemap.xml`);
   const sitemap = await sitemapResponse.text();
   assert(sitemapResponse.status === 200 && sitemapResponse.headers.get('content-type')?.startsWith('application/xml'), 'sitemap.xml is missing or has the wrong content type.');
+  if (indexable) assert(!sitemapResponse.headers.has('x-robots-tag'), 'The production sitemap unexpectedly includes noindex.');
+  else assert(sitemapResponse.headers.get('x-robots-tag') === 'noindex, nofollow', 'The preview sitemap is missing its noindex HTTP header.');
   assert(sitemap.includes(`<loc>${publicOrigin}/</loc>`) && sitemap.includes('<lastmod>'), 'sitemap.xml does not contain the canonical homepage.');
-  assert((sitemap.match(/<url>/g) || []).length === officialSnapshot.models.length + 2, 'sitemap.xml does not contain the homepage, catalogue, and every model page.');
+  assert((sitemap.match(/<url>/g) || []).length === officialSnapshot.models.length + 3, 'sitemap.xml does not contain the homepage, catalogue, price guide, and every model page.');
   assert(sitemap.includes(`<loc>${publicOrigin}/modeles/</loc>`), 'sitemap.xml is missing the model catalogue.');
+  assert(sitemap.includes(`<loc>${publicOrigin}/prix-maison-usinee-quebec/</loc>`), 'sitemap.xml is missing the published price guide.');
+  assert(!sitemap.includes('/realisations/'), 'The noindex realizations placeholder leaked into the sitemap.');
   for (const model of officialSnapshot.models) {
     assert(sitemap.includes(`<loc>${publicOrigin}/modeles/${model.id}/</loc>`), `sitemap.xml is missing the ${model.id} model page.`);
   }
@@ -251,10 +266,49 @@ try {
   assert(modelStructuredData?.['@graph']?.some(item => item['@type'] === 'Product' && item.name === 'Modèle de maison Lisbonne'), 'The Lisbonne Product structured data is missing.');
   assert(modelStructuredData?.['@graph']?.some(item => item['@type'] === 'BreadcrumbList' && item.itemListElement.length === 3), 'The Lisbonne breadcrumb structured data is missing.');
   assert(!modelHtml.includes('<script src=') && !modelHtml.includes('Cette expérience nécessite JavaScript'), 'The model page relies on client-side rendering.');
+  assert(modelHtml.includes('Idéal pour') && modelHtml.includes('Terrain à valider') && modelHtml.includes('Pistes de personnalisation'), 'The model page is missing its decision-oriented editorial profile.');
+  assert(modelHtml.includes('Comparer ce modèle') && modelHtml.includes('Demander une estimation pour Lisbonne') && modelHtml.includes('Parler à un conseiller'), 'The model conversion actions are incomplete.');
+  assert(modelHtml.includes('.button{white-space:normal;text-align:center}') && modelHtml.includes('.model-heading .button{width:100%}'), 'Long model CTAs can overflow on mobile.');
   const modelHead = await fetch(`${baseUrl}/modeles/lisbonne/`, { method: 'HEAD' });
   assert(modelHead.status === 200 && (await modelHead.text()) === '' && Number(modelHead.headers.get('content-length')) > 0, 'HEAD for a model page is incorrect.');
   const missingModel = await fetch(`${baseUrl}/modeles/modele-inconnu/`);
   assert(missingModel.status === 404, `Unknown model returned ${missingModel.status} instead of 404.`);
+
+  for (const id of ['lausanne-rive-sud', 'louisbourg']) {
+    const optimizedResponse = await fetch(`${baseUrl}/modeles/${id}/`);
+    const optimizedHtml = await optimizedResponse.text();
+    assert(optimizedResponse.status === 200, `${id} returned ${optimizedResponse.status}.`);
+    assert(optimizedHtml.includes(`-540x405.jpg.webp 540w`) && optimizedHtml.includes('width="800" height="600"'), `${id} is missing responsive image dimensions or its WebP srcset.`);
+    assert(optimizedHtml.includes(`src="https://maisonsturner.ca/app/uploads/2024/02/${id === 'louisbourg' ? 'louisbourg-plan' : 'lausanne-rive-sud-1'}.jpg.webp"`), `${id} still uses its heavy original JPEG as the primary image.`);
+  }
+
+  const [avignonResponse, lyonResponse] = await Promise.all([
+    fetch(`${baseUrl}/modeles/avignon/`),
+    fetch(`${baseUrl}/modeles/lyon/`),
+  ]);
+  const [avignonHtml, lyonHtml] = await Promise.all([avignonResponse.text(), lyonResponse.text()]);
+  const editorialBlock = htmlSource => htmlSource.match(/<section class="decision-profile"[\s\S]*?<\/section>/)?.[0] || '';
+  assert(editorialBlock(avignonHtml).length > 400 && editorialBlock(lyonHtml).length > 400, 'The closest model pair is missing substantial editorial profiles.');
+  assert(editorialBlock(avignonHtml) !== editorialBlock(lyonHtml), 'Avignon and Lyon still have identical decision-oriented content.');
+
+  const priceRedirect = await fetch(`${baseUrl}/prix-maison-usinee-quebec`, { redirect: 'manual' });
+  assert(priceRedirect.status === 308 && priceRedirect.headers.get('location') === `${publicOrigin}/prix-maison-usinee-quebec/`, 'The price guide does not redirect to its trailing-slash canonical URL.');
+  const priceResponse = await fetch(`${baseUrl}/prix-maison-usinee-quebec/`);
+  const priceHtml = await priceResponse.text();
+  assert(priceResponse.status === 200 && priceHtml.includes('<h1>Prix d’une maison usinée au Québec</h1>'), 'The price guide is missing or has no useful H1.');
+  assert(priceHtml.includes(`<link rel="canonical" href="${publicOrigin}/prix-maison-usinee-quebec/">`) && priceHtml.includes(`content="${indexable ? 'index, follow, max-image-preview:large' : 'noindex, nofollow'}"`), 'The price guide metadata does not match the environment.');
+  assert(priceHtml.includes('Excavation et fondation') && priceHtml.includes('Raccordements et préparation du chantier') && priceHtml.includes('Planifier mon budget'), 'The price guide lacks useful commercial content or its CTA.');
+  const priceStructuredDataMatch = priceHtml.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+  const priceStructuredData = priceStructuredDataMatch ? JSON.parse(priceStructuredDataMatch[1]) : null;
+  assert(priceStructuredData?.['@graph']?.some(item => item['@type'] === 'FAQPage' && item.mainEntity.length === 4), 'The price guide FAQ structured data is missing or incomplete.');
+
+  const realizationsRedirect = await fetch(`${baseUrl}/realisations`, { redirect: 'manual' });
+  assert(realizationsRedirect.status === 308 && realizationsRedirect.headers.get('location') === `${publicOrigin}/realisations/`, 'The realizations page does not redirect to its trailing-slash URL.');
+  const realizationsResponse = await fetch(`${baseUrl}/realisations/`);
+  const realizationsHtml = await realizationsResponse.text();
+  assert(realizationsResponse.status === 200 && realizationsHtml.includes('<h1>Réalisations Maisons S. Turner</h1>'), 'The realizations page scaffold is missing.');
+  assert(realizationsHtml.includes('<meta name="robots" content="noindex, nofollow">') && realizationsResponse.headers.get('x-robots-tag') === 'noindex, nofollow', 'The realizations placeholder is not protected from indexing.');
+  assert(realizationsHtml.includes('Les premières réalisations documentées seront ajoutées ici') && !realizationsHtml.includes('Projet exemple'), 'The realizations page is not honest about its current content state.');
 
   const missingPage = await fetch(`${baseUrl}/ceci-nexiste-pas`);
   assert(missingPage.status === 404, `Missing page returned ${missingPage.status} instead of 404.`);

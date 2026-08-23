@@ -23,7 +23,15 @@ instead of being passed through to Node:
 | `TURNER_CRM_WEBHOOK_URL` | disabled | Absolute HTTP(S) CRM endpoint |
 | `TURNER_FALLBACK_ONLY` | `0` | Use `0`, `1`, `false`, or `true` |
 | `TURNER_PUBLIC_ORIGIN` | `https://maisonsturner.ca` | Canonical origin used by SEO metadata, robots, and sitemap |
-| `TURNER_INDEXABLE` | `true` | Set to `false` to emit `noindex` and block crawling on a preview host |
+| `TURNER_INDEXABLE` | `true` | Global indexing kill switch; set to `false` to emit `noindex` |
+| `TURNER_PREVIEW` | automatic | Optional explicit preview override; preview always wins over `TURNER_INDEXABLE` |
+
+In automatic mode, requests whose configured or incoming host is `localhost`,
+`127.0.0.1`, a Tailscale `*.ts.net` name, or contains `tailscale` receive
+`noindex, nofollow` in both HTML and `X-Robots-Tag`. Their `robots.txt` allows
+technical crawls but does not advertise the sitemap. The sitemap remains directly
+available for QA, but also carries an `X-Robots-Tag` noindex header. Set
+`TURNER_PREVIEW=false` only for the official production host.
 
 ### Keep the macOS preview running
 
@@ -43,6 +51,7 @@ TURNER_SERVICE_HOST=127.0.0.1 \
 TURNER_SERVICE_PORT=4180 \
 TURNER_SERVICE_PUBLIC_ORIGIN=https://preview.example.com \
 TURNER_SERVICE_INDEXABLE=false \
+TURNER_SERVICE_PREVIEW=true \
 npm run service:install
 tailscale serve --bg 4180
 ```
@@ -103,11 +112,20 @@ trailing slash redirect permanently with HTTP `308`.
 
 `/robots.txt` and `/sitemap.xml` are generated from `TURNER_PUBLIC_ORIGIN`. Set
 that variable to the exact externally reachable origin, without a path. Preview
-hosts can use their preview origin for auditing. Set `TURNER_INDEXABLE=false`
-when the preview should not appear in search, then switch the public origin to
-`https://maisonsturner.ca` and enable indexing only at the official cutover.
-The sitemap contains the homepage, catalogue, and all model pages. Unknown
-paths and unknown model slugs return a real `404`, including for `HEAD` requests.
+hosts remain auditable but are automatically protected from indexing. At the
+official cutover, use `TURNER_PUBLIC_ORIGIN=https://maisonsturner.ca` and
+`TURNER_PREVIEW=false`. The sitemap contains the homepage, catalogue, the
+published price guide, and all model pages; the noindex Réalisations scaffold
+is intentionally excluded. Unknown paths and unknown model slugs return a real
+`404`, including for `HEAD` requests.
+
+`/prix-maison-usinee-quebec/` is the first published commercial guide. It
+explains the budget factors without inventing prices and links into the model
+catalogue, planner, and contact path. `/realisations/` is ready for authorized
+project photography and case-study data, but remains `noindex` until real
+projects are approved. The other planned commercial intents are defined as
+unpublished scaffolds in `lib/seo-pages.mjs`; they do not create thin public
+routes or sitemap entries.
 
 ## Official content snapshot
 
@@ -139,6 +157,10 @@ TURNER_FALLBACK_ONLY=1 PORT=4174 npm start
 - original rich responsive layout restored
 - interactive catalogue of all official model sheets with source provenance
 - server-rendered catalogue and individual model URLs for search crawlers
+- responsive WebP model imagery with fixed dimensions and a single critical preload
+- decision profiles covering fit, terrain, ambiance, personalization, and related models
+- verified Turner proof section and guided catalogue-to-estimate conversion path
+- published house-price planning guide and noindex realizations scaffold
 - filters for all published types, styles and bedroom counts
 - model comparison with hide/clear controls
 - official five-step project process explorer
@@ -233,6 +255,7 @@ Environment=HOST=127.0.0.1
 Environment=PORT=4173
 Environment=TURNER_DATA_DIR=/var/lib/maisons-turner
 Environment=TURNER_PUBLIC_ORIGIN=https://maisonsturner.ca
+Environment=TURNER_PREVIEW=false
 EnvironmentFile=-/etc/maisons-turner.env
 ExecStart=/usr/bin/node /opt/maisons-turner/server.mjs
 Restart=on-failure
@@ -259,3 +282,6 @@ alerts there or in the organization’s logging platform.
 - Connect the project intake webhook to the real CRM/backend before public production launch.
 - Replace local JSONL storage with an approved encrypted data store and retention policy before handling production submissions.
 - Define production metrics, centralized log retention, alert thresholds, and an incident owner.
+- Connect Google Search Console and GA4 on the official domain, then rerun SiteGuru after deployment.
+- Add authorized photos and factual project stories before making `/realisations/` indexable.
+- Confirm internal commercial figures such as delivered-project counts before adding public proof statistics.

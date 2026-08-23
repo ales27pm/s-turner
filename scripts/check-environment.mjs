@@ -59,6 +59,7 @@ await expectStartupFailure({ HOST: 'bad host' }, /HOST must be a hostname or IP 
 await expectStartupFailure({ TURNER_CRM_WEBHOOK_URL: 'ftp:\/\/example.com/hook' }, /TURNER_CRM_WEBHOOK_URL must use http: or https:/);
 await expectStartupFailure({ TURNER_FALLBACK_ONLY: 'sometimes' }, /TURNER_FALLBACK_ONLY must be one of/);
 await expectStartupFailure({ TURNER_INDEXABLE: 'sometimes' }, /TURNER_INDEXABLE must be one of/);
+await expectStartupFailure({ TURNER_PREVIEW: 'sometimes' }, /TURNER_PREVIEW must be one of/);
 await expectStartupFailure({ TURNER_PUBLIC_ORIGIN: 'https:\/\/example.com/path' }, /TURNER_PUBLIC_ORIGIN must contain only an HTTP\(S\) scheme and host/);
 
 console.log('Runtime environment validation checks passed.');

@@ -6,7 +6,7 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync, gunzip } from
 import { promisify } from 'node:util';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { parseDirectory, parseFlag, parseHost, parseHttpUrl, parseOrigin, parsePort } from './scripts/runtime-config.mjs';
-import { buildSitemapXml, faviconLinks, renderCatalogPage, renderModelPage } from './lib/seo-pages.mjs';
+import { buildSitemapXml, faviconLinks, renderCatalogPage, renderModelPage, renderPriceGuidePage, renderRealizationsPage } from './lib/seo-pages.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const port = parsePort(process.env.PORT);
@@ -18,7 +18,10 @@ const adminToken = process.env.TURNER_ADMIN_TOKEN || '';
 const crmWebhookUrl = parseHttpUrl(process.env.TURNER_CRM_WEBHOOK_URL, { name: 'TURNER_CRM_WEBHOOK_URL', optional: true });
 const fallbackOnly = parseFlag(process.env.TURNER_FALLBACK_ONLY, { name: 'TURNER_FALLBACK_ONLY' });
 const publicOrigin = parseOrigin(process.env.TURNER_PUBLIC_ORIGIN, { name: 'TURNER_PUBLIC_ORIGIN', fallback: 'https://maisonsturner.ca' });
-const indexable = parseFlag(process.env.TURNER_INDEXABLE, { name: 'TURNER_INDEXABLE', fallback: true });
+const indexingEnabled = parseFlag(process.env.TURNER_INDEXABLE, { name: 'TURNER_INDEXABLE', fallback: true });
+const previewOverride = process.env.TURNER_PREVIEW === undefined
+  ? null
+  : parseFlag(process.env.TURNER_PREVIEW, { name: 'TURNER_PREVIEW' });
 const officialContent = JSON.parse(await readFile(join(root, 'data', 'official-content.json'), 'utf8'));
 
 const mime = {
@@ -107,6 +110,11 @@ const visualBaseline = {
   ],
 };
 
+const proofStats = Object.freeze([
+  { label: 'Maisons livrées', value: null, status: 'requires-internal-confirmation' },
+  { label: 'Projets documentés', value: null, status: 'requires-internal-confirmation' },
+]);
+
 const implementationStatus = {
   implemented: [
     'contact form submits to /api/project-intake instead of ending in a mock-only local toast',
@@ -120,11 +128,16 @@ const implementationStatus = {
     'official process, FAQ, module components, contact hours and verification links are included in the rendered application',
     'server-rendered SEO metadata, structured data, robots.txt and sitemap.xml are available without client-side JavaScript',
     `${officialContent.models.length} model pages and the catalogue index are rendered as crawlable HTML`,
+    'preview and Tailscale hosts are automatically protected with noindex metadata and HTTP headers while remaining crawlable for technical audits',
+    'model pages use responsive WebP imagery, decision profiles, related models and direct estimate handoff',
+    'the published price guide explains project budget factors without unsupported price claims',
   ],
   stillPrototype: [
     'budget values are still user-entered or sample values, not official pricing',
     'local intake storage and the privacy implementation still need production review before handling real submissions',
     'payment, appointment scheduling and CRM authentication are intentionally out of scope',
+    'the realizations page remains noindex until authorized project photography and factual case studies are available',
+    'commercial proof statistics remain unpublished until Turner confirms the source figures',
   ],
 };
 
@@ -160,6 +173,33 @@ function escapeHtml(value) {
 
 function publicUrl(pathname = '/') {
   return new URL(pathname, `${publicOrigin}/`).href;
+}
+
+function isPreviewHostname(value) {
+  const raw = String(value || '').trim().toLowerCase();
+  const hostname = raw.startsWith('[')
+    ? raw.slice(1, raw.indexOf(']'))
+    : raw.replace(/:\d+$/, '');
+  return hostname.includes('localhost')
+    || hostname === '127.0.0.1'
+    || hostname === '::1'
+    || hostname.endsWith('.ts.net')
+    || hostname.includes('tailscale');
+}
+
+function requestIndexable(req) {
+  if (!indexingEnabled) return false;
+  if (previewOverride !== null) return !previewOverride;
+  const configuredHost = new URL(publicOrigin).hostname;
+  const requestHosts = [req?.headers?.host, req?.headers?.['x-forwarded-host']]
+    .flatMap(value => String(value || '').split(','))
+    .map(value => value.trim())
+    .filter(Boolean);
+  return !isPreviewHostname(configuredHost) && !requestHosts.some(isPreviewHostname);
+}
+
+function indexingHeaders(indexable) {
+  return indexable ? {} : { 'X-Robots-Tag': 'noindex, nofollow' };
 }
 
 function hashForLog(value) {
@@ -401,7 +441,7 @@ async function handleBudgetSummary(req, res) {
   return sendJson(res, 200, { ok: true, summary: calculateBudget(payload) });
 }
 
-function apiConfig() {
+function apiConfig(indexable) {
   return {
     ok: true,
     brand: officialContent.company.name,
@@ -470,6 +510,7 @@ function patchClientJs(source) {
     .replace("if (state.filters.style && model.style !== state.filters.style) return false;", "if (state.filters.style && !(model.styles || [model.style]).includes(state.filters.style)) return false;")
     .replace("'Tous les modèles du prototype'", "'Catalogue officiel vérifié'")
     .replace('<button class="details-button" type="button" data-model-id="${model.id}">Voir le modèle →</button>', '<a class="details-button" href="/modeles/${escapeHTML(model.id)}/">Voir le modèle →</a>')
+    .replace('<button class="quote-button" type="button" data-quote-model="${model.id}">Préparer une demande</button>', '<button class="quote-button" type="button" data-quote-model="${model.id}">Demander une estimation</button>')
     .replace('models: models.map(({ remoteImage, localImage, ...model }) => model),', 'models: models.map((model) => ({ ...model })),')
     .replace('href="https://maisonsturner.ca/modeles/${model.id}"', 'href="${escapeHTML(model.sourceUrl)}"')
     .replace('La comparaison porte sur les données publiques utilisées dans ce prototype. Un conseiller doit confirmer les options et modifications possibles.', 'La comparaison porte sur les spécifications publiées par Turner. Les options doivent être confirmées avec un conseiller.');
@@ -519,6 +560,19 @@ function patchClientJs(source) {
   );
   output = replaceRequired(
     output,
+    `    $('#contact-model').innerHTML = options;`,
+    `    $('#contact-model').innerHTML = options;
+    const requestedModel = new URLSearchParams(window.location.search).get('modele');
+    if (models.some((model) => model.id === requestedModel)) {
+      $('#contact-model').value = requestedModel;
+      const requested = models.find((model) => model.id === requestedModel);
+      const message = $('#contact-form textarea[name="message"]');
+      if (message && !message.value.trim()) message.value = \`Je souhaite discuter du modèle \${requested.name} et recevoir une estimation adaptée à mon projet.\`;
+    }`,
+    'The requested model handoff',
+  );
+  output = replaceRequired(
+    output,
     `  document.addEventListener('DOMContentLoaded', init);`,
     `  const scheduleInit = () => {\n    if ('requestIdleCallback' in window) window.requestIdleCallback(init, { timeout: 500 });\n    else setTimeout(init, 0);\n  };\n  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scheduleInit, { once: true });\n  else scheduleInit();`,
     'The post-paint client initialization',
@@ -531,7 +585,7 @@ function baselineHeadMarkup() {
   return `\n<meta name="turner-baseline" content="${escapeHtml(`${visualBaseline.mode}/${visualBaseline.payload}`)}">\n<meta name="turner-content-verified-at" content="${escapeHtml(officialContent.verifiedAt)}">\n<link rel="preconnect" href="https://maisonsturner.ca" crossorigin>\n<link rel="dns-prefetch" href="//maisonsturner.ca">\n<link rel="preload" as="image" type="image/webp" href="${escapeHtml(heroVisual.src)}" imagesrcset="${escapeHtml(heroVisual.srcset)}" imagesizes="${escapeHtml(heroVisual.sizes)}" media="(min-width: 901px)" fetchpriority="high">\n<script>window.__TURNER_BASELINE__=${baselineJson};</script>`;
 }
 
-function seoHeadMarkup() {
+function seoHeadMarkup(indexable) {
   const canonical = publicUrl('/');
   const businessId = `${canonical}#business`;
   const websiteId = `${canonical}#website`;
@@ -613,8 +667,29 @@ function enhanceSeo(html) {
     .replace(originalHeading, '<h1 id="hero-title">Maisons usinées<br />personnalisées<br /><span>au Québec.</span></h1>');
 }
 
-function robotsText() {
-  if (!indexable) return 'User-agent: *\nDisallow: /\n';
+function enhanceHomepageContent(html) {
+  const heroCopy = '<p>Des maisons personnalisées fabriquées au Québec, avec des inclusions claires et un accompagnement jusqu’à la remise des clés.</p>';
+  const proofMarkup = `<section class="turner-proof section" id="difference-turner" aria-labelledby="difference-turner-title"><div class="shell"><div class="section-heading reveal"><div><span class="section-index">02 — La différence Turner</span><h2 id="difference-turner-title">Des preuves concrètes avant les promesses.</h2></div><p>Chaque étape doit rendre visibles le plan, la portée des travaux et la prochaine décision.</p></div><div class="turner-proof-grid reveal"><article><strong>Fabrication québécoise certifiée</strong><p>Des modules fabriqués en usine selon la certification CAN/CSA-A277 publiée par Turner.</p></article><article><strong>Plans personnalisables</strong><p>Un modèle sert de point de départ; les modifications réalisables sont étudiées avec un conseiller.</p></article><article><strong>Du terrain aux clés</strong><p>Terrain, choix, contrat, production et livraison sont traités comme un seul parcours.</p></article><article><strong>Portée clarifiée</strong><p>Inclusions, options, excavation, fondation, raccordements et travaux du client sont distingués.</p></article><article><strong>Garantie à vérifier</strong><p>Turner annonce la garantie GCR; son statut et sa portée restent vérifiables au répertoire.</p></article><article><strong>Modèles à Trois-Rivières</strong><p>Plusieurs maisons modèles sont annoncées comme visitables sur rendez-vous aux bureaux Turner.</p></article></div><ol class="decision-path reveal" aria-label="Parcours de sélection"><li><span>1</span><strong>Choisir un style</strong></li><li><span>2</span><strong>Planifier le budget</strong></li><li><span>3</span><strong>Comparer trois modèles</strong></li><li><span>4</span><strong>Parler à un conseiller</strong></li><li><span>5</span><strong>Recevoir une estimation</strong></li></ol><div class="turner-proof-actions reveal"><a class="button button-dark" href="/prix-maison-usinee-quebec/">Comprendre le budget</a><a class="button button-secondary" href="#processus">Voir la démarche</a><a class="text-button" href="/realisations/">Voir la page Réalisations</a></div></div></section>`;
+  html = replaceRequired(html, heroCopy, '<p>Des modèles clairs, des inclusions visibles et un accompagnement sans zones grises.</p>', 'The homepage hero promise');
+  html = html.replace(
+    /<ul class="hero-proof" aria-label="Engagements clés">[\s\S]*?<\/ul>/,
+    '<ul class="hero-proof" aria-label="Engagements clés"><li><span aria-hidden="true">✓</span> Fabrication modulaire certifiée</li><li><span aria-hidden="true">✓</span> Livraison partout au Québec</li><li><span aria-hidden="true">✓</span> Plans personnalisables</li><li><span aria-hidden="true">✓</span> Garantie GCR</li></ul>',
+  );
+  html = html.replace(/<section class="value-rail shell reveal"[\s\S]*?<\/section>/, proofMarkup);
+  html = html
+    .replace('02 — Les collections', '03 — Les collections')
+    .replace('03 — Aucun compromis', '04 — Aucun compromis')
+    .replace('04 — Votre projet', '05 — Votre projet')
+    .replace('05 — Planificateur', '06 — Planificateur')
+    .replace('06 — Questions utiles', '07 — Questions utiles')
+    .replace('07 — Parlons du projet', '08 — Parlons du projet')
+    .replaceAll('<a href="#contact">Contact</a>', '<a href="/prix-maison-usinee-quebec/">Prix et budget</a><a href="#contact">Contact</a>')
+    .replace('<div><h3>Ressources</h3><button type="button" data-open-inclusions>', '<div><h3>Ressources</h3><a href="/prix-maison-usinee-quebec/">Prix et budget</a><a href="/realisations/">Réalisations</a><button type="button" data-open-inclusions>');
+  return html;
+}
+
+function robotsText(indexable) {
+  if (!indexable) return 'User-agent: *\nAllow: /\n';
   return `User-agent: *\nAllow: /\nSitemap: ${publicUrl('/sitemap.xml')}\n`;
 }
 
@@ -687,11 +762,12 @@ const compareCss = `
 
 const fallbackCss = `
 /* Completion layer: only fills missing original-runtime sections. */
+.hero-copy h1,.section-heading h2,.transparency-intro h2,.planner-intro h2,.faq-heading h2,.contact-copy h2{letter-spacing:0}.hero-proof{max-width:640px}.turner-proof{padding-block:clamp(76px,8vw,112px);background:var(--white,#fff);border-block:1px solid var(--line,#e7ddd2)}.turner-proof .section-heading{margin-bottom:34px}.turner-proof .section-heading h2{max-width:760px}.turner-proof .section-heading>p{max-width:430px}.turner-proof-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;border-top:1px solid var(--line,#e7ddd2);border-left:1px solid var(--line,#e7ddd2)}.turner-proof-grid article{min-height:180px;padding:24px;border-right:1px solid var(--line,#e7ddd2);border-bottom:1px solid var(--line,#e7ddd2)}.turner-proof-grid strong{display:block;color:var(--navy,#112634);font-family:var(--display,Georgia,serif);font-size:1.35rem;font-weight:600}.turner-proof-grid p{margin:10px 0 0;color:var(--muted,#64707a);font-size:.86rem;line-height:1.65}.decision-path{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin:34px 0 0;padding:0;list-style:none;border-top:1px solid var(--line,#e7ddd2)}.decision-path li{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:10px;min-height:72px;padding:12px 16px;border-right:1px solid var(--line,#e7ddd2)}.decision-path li:last-child{border-right:0}.decision-path span{display:grid;width:30px;height:30px;place-items:center;color:var(--white,#fff);background:var(--navy,#112634);border-radius:50%;font-size:.72rem;font-weight:800}.decision-path strong{font-size:.78rem;line-height:1.35}.turner-proof-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:24px}.turner-proof-actions .button,.turner-proof-actions .text-button{min-height:48px}.turner-proof-actions .text-button{display:inline-flex;align-items:center}@media(max-width:980px){.turner-proof-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.decision-path{grid-template-columns:1fr 1fr}.decision-path li{border-bottom:1px solid var(--line,#e7ddd2)}}@media(max-width:720px){.turner-proof-grid,.decision-path{grid-template-columns:1fr}.turner-proof-grid article{min-height:0}.decision-path li{border-right:0}.turner-proof-actions{align-items:stretch;flex-direction:column}.turner-proof-actions>*{width:100%;justify-content:center}}@media(max-width:440px){.hero-copy h1{font-size:2.95rem}}
 .form-status[data-state="pending"]{color:var(--muted,#64707a)}.form-status[data-state="error"]{color:#a2382b}.form-status[data-state="success"]{color:var(--success,#26734d)}
 .catalog-pagination{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:10px;margin-top:28px}.catalog-pagination[hidden],.catalog-pagination #show-more-models[hidden]{display:none}.catalog-pagination a{text-decoration:none}
 .official-content-note{margin-top:4px;font-size:.78rem;color:var(--muted,#64707a)}.official-content-note a,.contact-hours a,.consent a{color:inherit;text-decoration:underline;text-underline-offset:3px}.certification-grid article a{display:flex;flex-direction:column;justify-content:center;width:100%;height:100%;color:inherit;text-decoration:none}.certification-grid article small{margin-top:5px;font-size:.68rem;text-transform:uppercase}.certification-note{padding-top:12px;padding-bottom:18px;font-size:.78rem;line-height:1.5}.model-card,.turner-fallback-card{content-visibility:auto;contain-intrinsic-size:520px}.contact-hours a{min-height:32px;margin-top:4px;font-size:.75rem}
 .brand,.compare-toggle,.details-button,.quote-button,.text-button,.turner-fallback-actions button,.turner-fallback-actions a{min-height:44px}.model-actions a.details-button{display:inline-flex;align-items:center;font-size:.78rem;font-weight:780;text-decoration:none}.model-actions a.details-button:hover{text-decoration:underline;text-underline-offset:4px}.consent{min-height:44px}.consent input[type="checkbox"]{min-width:18px;min-height:18px}.range-field input[type="range"]{min-height:44px;touch-action:pan-y}@media(max-width:720px){footer a,footer button{display:flex;align-items:center;min-height:44px}.compare-mini-button,.compare-return{min-height:44px}.faq-question{grid-template-columns:34px minmax(0,1fr) 48px}.faq-plus{justify-self:center}}
-.turner-honeypot{position:absolute!important;left:-10000px!important;width:1px!important;height:1px!important;overflow:hidden!important}.turner-fallback-models{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin:18px 0 40px}.turner-fallback-card{background:var(--white,#fff);border:1px solid var(--border,#eadfd4);border-radius:8px;overflow:hidden;box-shadow:0 14px 36px rgba(9,31,44,.09)}.turner-fallback-card img{width:100%;height:190px;object-fit:cover}.turner-fallback-card-body{padding:16px}.turner-fallback-card h3{font-family:var(--display-font,Georgia,serif);font-size:1.7rem;margin:.2rem 0}.turner-fallback-card p{color:var(--muted,#64707a);margin:.25rem 0 .8rem}.turner-fallback-tag{display:inline-flex;margin-top:-38px;margin-left:12px;position:relative;z-index:1;background:rgba(9,31,44,.88);color:white;border-radius:999px;padding:7px 10px;font-size:.72rem;font-weight:800}.turner-fallback-specs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}.turner-fallback-specs span{background:var(--cream,#f6f1ea);border-radius:8px;padding:9px;text-align:center;font-size:.78rem}.turner-fallback-actions{display:flex;gap:8px}.turner-fallback-actions button,.turner-fallback-actions a{display:inline-flex;align-items:center;justify-content:center;min-height:44px;border:1px solid var(--copper,#bd6740);border-radius:8px;background:white;color:var(--copper,#bd6740);font-weight:800;padding:0 13px;text-decoration:none}.turner-fallback-panel,.turner-fallback-faq{border:1px solid var(--border,#eadfd4);border-radius:8px;background:white;padding:22px;margin-top:14px}.turner-fallback-panel h3{font-family:var(--display-font,Georgia,serif);font-size:2rem;margin:.2rem 0}.turner-fallback-panel ul{list-style:none;padding:0;margin:14px 0 0;display:grid;gap:8px}.turner-fallback-panel li{background:var(--cream,#f6f1ea);border-radius:8px;padding:10px}.turner-fallback-faq details{border:1px solid var(--border,#eadfd4);border-radius:8px;background:white;margin:10px 0;overflow:hidden}.turner-fallback-faq summary{cursor:pointer;font-weight:900;padding:15px 16px}.turner-fallback-faq p{padding:0 16px 16px;margin:0;color:var(--muted,#64707a);line-height:1.5}.turner-toast{position:fixed;z-index:500;left:16px;right:16px;bottom:16px;background:#071b27;color:white;border-radius:8px;padding:13px 16px;text-align:center;box-shadow:0 16px 44px rgba(0,0,0,.24)}html{scroll-behavior:smooth}body{text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased}.hero h1,.title,.section-title,.display{text-wrap:balance}body.turner-compare-visible{padding-bottom:96px}@media(max-width:720px){.turner-fallback-models{grid-template-columns:1fr}.turner-fallback-card img{height:210px}body.turner-compare-visible{padding-bottom:128px}}@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}}
+.turner-honeypot{position:absolute!important;left:-10000px!important;width:1px!important;height:1px!important;overflow:hidden!important}.turner-fallback-models{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin:18px 0 40px}.turner-fallback-card{background:var(--white,#fff);border:1px solid var(--border,#eadfd4);border-radius:8px;overflow:hidden;box-shadow:0 14px 36px rgba(9,31,44,.09)}.turner-fallback-card img{width:100%;height:190px;object-fit:cover}.turner-fallback-card-body{padding:16px}.turner-fallback-card h3{font-family:var(--display-font,Georgia,serif);font-size:1.7rem;margin:.2rem 0}.turner-fallback-card p{color:var(--muted,#64707a);margin:.25rem 0 .8rem}.turner-fallback-tag{display:inline-flex;margin-top:-38px;margin-left:12px;position:relative;z-index:1;background:rgba(9,31,44,.88);color:white;border-radius:999px;padding:7px 10px;font-size:.72rem;font-weight:800}.turner-fallback-specs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}.turner-fallback-specs span{background:var(--cream,#f6f1ea);border-radius:8px;padding:9px;text-align:center;font-size:.78rem}.turner-fallback-actions{display:flex;flex-wrap:wrap;gap:8px}.turner-fallback-actions button,.turner-fallback-actions a{display:inline-flex;align-items:center;justify-content:center;min-height:44px;border:1px solid var(--copper,#bd6740);border-radius:8px;background:white;color:var(--copper,#bd6740);font-weight:800;padding:0 13px;text-decoration:none}.turner-fallback-panel,.turner-fallback-faq{border:1px solid var(--border,#eadfd4);border-radius:8px;background:white;padding:22px;margin-top:14px}.turner-fallback-panel h3{font-family:var(--display-font,Georgia,serif);font-size:2rem;margin:.2rem 0}.turner-fallback-panel ul{list-style:none;padding:0;margin:14px 0 0;display:grid;gap:8px}.turner-fallback-panel li{background:var(--cream,#f6f1ea);border-radius:8px;padding:10px}.turner-fallback-faq details{border:1px solid var(--border,#eadfd4);border-radius:8px;background:white;margin:10px 0;overflow:hidden}.turner-fallback-faq summary{cursor:pointer;font-weight:900;padding:15px 16px}.turner-fallback-faq p{padding:0 16px 16px;margin:0;color:var(--muted,#64707a);line-height:1.5}.turner-toast{position:fixed;z-index:500;left:16px;right:16px;bottom:16px;background:#071b27;color:white;border-radius:8px;padding:13px 16px;text-align:center;box-shadow:0 16px 44px rgba(0,0,0,.24)}html{scroll-behavior:smooth}body{text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased}.hero h1,.title,.section-title,.display{text-wrap:balance}body.turner-compare-visible{padding-bottom:96px}@media(max-width:720px){.turner-fallback-models{grid-template-columns:1fr}.turner-fallback-card img{height:210px}.turner-fallback-actions>*{flex:1 1 100%}body.turner-compare-visible{padding-bottom:128px}}@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}}
 `;
 
 function completionJs() {
@@ -741,9 +817,36 @@ function completionJs() {
     function modelById(id) { return models.find(model => model.id === id); }
     function ensureModelOptions() {
       $$('#contact-model, #budget-model').forEach(select => {
-        if (select.options.length) return;
+        if (select.options.length === models.length + 1) return;
         select.innerHTML = '<option value="">À déterminer</option>' + models.map(model => '<option value="'+escapeText(model.id)+'">'+escapeText(model.name)+' — '+number.format(model.area)+' pi²</option>').join('');
       });
+    }
+    function applyRequestedModel() {
+      if (document.documentElement.dataset.turnerRequestApplied) return;
+      const params = new URLSearchParams(window.location.search);
+      const requested = modelById(params.get('modele'));
+      if (requested) {
+        if ($('#contact-model')) $('#contact-model').value = requested.id;
+        const message = $('#contact-form textarea[name="message"]');
+        if (message && !message.value.trim()) message.value = 'Je souhaite discuter du modèle '+requested.name+' et recevoir une estimation adaptée à mon projet.';
+      }
+      const comparison = modelById(params.get('comparer'));
+      if (comparison) {
+        let button = $('[data-compare-id="'+CSS.escape(comparison.id)+'"]') || $('[data-turner-fallback-compare="'+CSS.escape(comparison.id)+'"]');
+        const showMore = $('#show-more-models');
+        let guard = 0;
+        while (!button && showMore && !showMore.hidden && guard < 5) {
+          showMore.click();
+          button = $('[data-compare-id="'+CSS.escape(comparison.id)+'"]');
+          guard += 1;
+        }
+        if (button && button.getAttribute('aria-pressed') !== 'true') button.click();
+      }
+      if (requested || comparison) {
+        document.documentElement.dataset.turnerRequestApplied = 'true';
+        const target = window.location.hash && $(window.location.hash);
+        if (target) requestAnimationFrame(() => target.scrollIntoView({ behavior: 'auto', block: 'start' }));
+      }
     }
     function existingRealCards(section) {
       if (!section) return 0;
@@ -762,7 +865,7 @@ function completionJs() {
       const grid = document.createElement('div');
       grid.className = 'turner-fallback-models';
       grid.dataset.turnerFallbackModels = 'true';
-      grid.innerHTML = models.map(m => '<article class="turner-fallback-card" data-turner-fallback-model="'+escapeText(m.id)+'" data-type="'+escapeText(m.type)+'" data-styles="'+escapeText(m.styles.join('|'))+'" data-bedrooms="'+m.bedrooms+'" data-garage="'+String(m.garage)+'" data-area="'+m.area+'"><img src="'+escapeText(m.imageUrl)+'" alt="Modèle '+escapeText(m.name)+'" loading="lazy"><span class="turner-fallback-tag">'+escapeText(m.type)+' · '+escapeText(m.style)+'</span><div class="turner-fallback-card-body"><div style="display:flex;justify-content:space-between;gap:12px"><h3>'+escapeText(m.name)+'</h3><strong>'+number.format(m.area)+' pi²</strong></div><p>'+escapeText(m.description)+'</p><div class="turner-fallback-specs"><span><b>'+m.bedrooms+'</b><br>Ch.</span><span><b>'+m.bathrooms+'</b><br>S.B.</span><span><b>'+(m.garage?'Oui':'Non')+'</b><br>Garage</span></div><div class="turner-fallback-actions"><a href="/modeles/'+escapeText(m.id)+'/">Voir la fiche</a><button type="button" aria-pressed="false" data-turner-fallback-compare="'+escapeText(m.id)+'">Comparer</button></div></div></article>').join('');
+      grid.innerHTML = models.map(m => '<article class="turner-fallback-card" data-turner-fallback-model="'+escapeText(m.id)+'" data-type="'+escapeText(m.type)+'" data-styles="'+escapeText(m.styles.join('|'))+'" data-bedrooms="'+m.bedrooms+'" data-garage="'+String(m.garage)+'" data-area="'+m.area+'"><img src="'+escapeText(m.imageUrl)+'" alt="Modèle '+escapeText(m.name)+'" loading="lazy" decoding="async" width="540" height="405"><span class="turner-fallback-tag">'+escapeText(m.type)+' · '+escapeText(m.style)+'</span><div class="turner-fallback-card-body"><div style="display:flex;justify-content:space-between;gap:12px"><h3>'+escapeText(m.name)+'</h3><strong>'+number.format(m.area)+' pi²</strong></div><p>'+escapeText(m.description)+'</p><div class="turner-fallback-specs"><span><b>'+m.bedrooms+'</b><br>Ch.</span><span><b>'+m.bathrooms+'</b><br>S.B.</span><span><b>'+(m.garage?'Oui':'Non')+'</b><br>Garage</span></div><div class="turner-fallback-actions"><a href="/modeles/'+escapeText(m.id)+'/">Voir la fiche</a><button type="button" aria-pressed="false" data-turner-fallback-compare="'+escapeText(m.id)+'">Comparer</button><button type="button" data-turner-fallback-quote="'+escapeText(m.id)+'">Demander une estimation</button></div></div></article>').join('');
       const marker = $('.catalog-toolbar', section) || section;
       if (marker === section) section.appendChild(grid); else marker.insertAdjacentElement('afterend', grid);
     }
@@ -990,7 +1093,7 @@ function completionJs() {
         });
       });
     }
-    function initialize() { ensureModelOptions(); ensureModelFallback(); ensureProjectFallback(); ensureFaqFallback(); ensureFallbackShell(); applyFallbackFilters(); wireForms(); compareSync(); }
+    function initialize() { ensureModelOptions(); ensureModelFallback(); ensureProjectFallback(); ensureFaqFallback(); ensureFallbackShell(); applyFallbackFilters(); wireForms(); compareSync(); applyRequestedModel(); }
     document.addEventListener('click', event => {
       if (!window.TurnerPrototype) {
         const menuToggle = event.target.closest('[data-menu-toggle]');
@@ -1045,7 +1148,7 @@ function completionJs() {
   })();`;
 }
 
-async function buildRenderedApp() {
+async function buildRenderedApp(indexable) {
   const [rawHtml, rawCss, rawJs] = await Promise.all([
     gunzipText('payload/index.html.gz'),
     gunzipText('payload/styles.css.gz'),
@@ -1054,26 +1157,27 @@ async function buildRenderedApp() {
   const rawDocument = rawHtml
     .replace(/<script\s+src=["']\.\/app\.js["']\s+defer><\/script>/g, '')
     .replace(/<link\s+rel=["']stylesheet["']\s+href=["']\.\/styles\.css["']\s*\/?>/gi, '');
-  let html = enhanceSeo(rawDocument);
+  let html = enhanceHomepageContent(enhanceSeo(rawDocument));
   html = enhanceHomepagePerformance(patchVisualUrls(html));
   html = enhanceOfficialContent(enhanceContact(enhanceCompare(html)));
   const css = patchVisualUrls(rawCss);
   const safeJs = fallbackOnly ? '' : patchVisualUrls(patchClientJs(rawJs)).replaceAll('</script>', '<\\/script>');
   const completeJs = completionJs().replaceAll('</script>', '<\\/script>');
   return html
-    .replace('</head>', () => `${seoHeadMarkup()}\n${baselineHeadMarkup()}\n<style>${css}\n${compareCss}\n${fallbackCss}</style></head>`)
+    .replace('</head>', () => `${seoHeadMarkup(indexable)}\n${baselineHeadMarkup()}\n<style>${css}\n${compareCss}\n${fallbackCss}</style></head>`)
     .replace('</body>', () => `${safeJs ? `<script>${safeJs}</script>` : ''}<script>${completeJs}</script></body>`);
 }
 
-let renderedAppPromise;
-function renderApp() {
-  if (!renderedAppPromise) {
-    renderedAppPromise = buildRenderedApp().catch(error => {
-      renderedAppPromise = undefined;
+const renderedAppPromises = new Map();
+function renderApp(indexable) {
+  if (!renderedAppPromises.has(indexable)) {
+    const promise = buildRenderedApp(indexable).catch(error => {
+      renderedAppPromises.delete(indexable);
       throw error;
     });
+    renderedAppPromises.set(indexable, promise);
   }
-  return renderedAppPromise;
+  return renderedAppPromises.get(indexable);
 }
 
 function isCompressible(type) {
@@ -1149,7 +1253,7 @@ function isReadRequest(req) {
   return req.method === 'GET' || req.method === 'HEAD';
 }
 
-async function health() {
+async function health(indexable) {
   const [html, css, js] = await Promise.all([
     gunzipText('payload/index.html.gz'),
     gunzipText('payload/styles.css.gz'),
@@ -1173,32 +1277,37 @@ async function health() {
 const server = http.createServer(async (req, res) => {
   try {
     const route = cleanPath(req.url || '/');
-    if (route === '__health') return isReadRequest(req) ? sendJson(res, 200, await health()) : methodNotAllowed(res, ['GET', 'HEAD']);
+    const indexable = requestIndexable(req);
+    if (route === '__health') return isReadRequest(req) ? sendJson(res, 200, await health(indexable)) : methodNotAllowed(res, ['GET', 'HEAD']);
     if (route === '__baseline') return isReadRequest(req) ? sendJson(res, 200, visualBaseline) : methodNotAllowed(res, ['GET', 'HEAD']);
     if (route === '__visuals') return isReadRequest(req) ? sendJson(res, 200, { sourceMap: [...visualSourceMap.entries()], preloadVisuals }) : methodNotAllowed(res, ['GET', 'HEAD']);
-    if (route === 'robots.txt') return isReadRequest(req) ? send(res, 200, robotsText(), 'text/plain; charset=utf-8', 'public, max-age=3600') : methodNotAllowed(res, ['GET', 'HEAD']);
-    if (route === 'sitemap.xml') return isReadRequest(req) ? send(res, 200, sitemapXml(), 'application/xml; charset=utf-8', 'public, max-age=3600') : methodNotAllowed(res, ['GET', 'HEAD']);
-    if (route === 'api/config') return isReadRequest(req) ? sendJson(res, 200, apiConfig()) : methodNotAllowed(res, ['GET', 'HEAD']);
+    if (route === 'robots.txt') return isReadRequest(req) ? send(res, 200, robotsText(indexable), 'text/plain; charset=utf-8', 'public, max-age=3600') : methodNotAllowed(res, ['GET', 'HEAD']);
+    if (route === 'sitemap.xml') return isReadRequest(req) ? send(res, 200, sitemapXml(), 'application/xml; charset=utf-8', indexable ? 'public, max-age=3600' : 'no-store, max-age=0', indexingHeaders(indexable)) : methodNotAllowed(res, ['GET', 'HEAD']);
+    if (route === 'api/config') return isReadRequest(req) ? sendJson(res, 200, apiConfig(indexable)) : methodNotAllowed(res, ['GET', 'HEAD']);
     if (route === 'api/official-content') return isReadRequest(req) ? sendJson(res, 200, { ok: true, ...officialContent }) : methodNotAllowed(res, ['GET', 'HEAD']);
     if (route === 'api/implementation-status') return isReadRequest(req) ? sendJson(res, 200, { ok: true, ...implementationStatus }) : methodNotAllowed(res, ['GET', 'HEAD']);
     if (route === 'api/budget/summary') return await handleBudgetSummary(req, res);
     if (route === 'api/project-intake') return await handleProjectIntake(req, res);
     if (!isReadRequest(req)) return methodNotAllowed(res, ['GET', 'HEAD']);
-    if (route === '' || route === 'index.html') return send(res, 200, await renderApp(), mime['.html']);
+    if (route === '' || route === 'index.html') return send(res, 200, await renderApp(indexable), mime['.html'], 'no-store, max-age=0', indexingHeaders(indexable));
     if (route === 'modeles') return permanentRedirect(res, publicUrl('/modeles/'));
-    if (route === 'modeles/') return send(res, 200, renderCatalogPage({ content: officialContent, publicOrigin, indexable }), mime['.html']);
+    if (route === 'modeles/') return send(res, 200, renderCatalogPage({ content: officialContent, publicOrigin, indexable }), mime['.html'], 'no-store, max-age=0', indexingHeaders(indexable));
+    if (route === 'prix-maison-usinee-quebec') return permanentRedirect(res, publicUrl('/prix-maison-usinee-quebec/'));
+    if (route === 'prix-maison-usinee-quebec/') return send(res, 200, renderPriceGuidePage({ content: officialContent, publicOrigin, indexable }), mime['.html'], 'no-store, max-age=0', indexingHeaders(indexable));
+    if (route === 'realisations') return permanentRedirect(res, publicUrl('/realisations/'));
+    if (route === 'realisations/') return send(res, 200, renderRealizationsPage({ content: officialContent, publicOrigin }), mime['.html'], 'no-store, max-age=0', indexingHeaders(false));
     const modelRoute = /^modeles\/([a-z0-9-]+)(\/?)$/.exec(route);
     if (modelRoute) {
       const model = officialContent.models.find(candidate => candidate.id === modelRoute[1]);
       if (!model) return send(res, 404, 'Not found');
       if (modelRoute[2] !== '/') return permanentRedirect(res, publicUrl(`/modeles/${model.id}/`));
-      return send(res, 200, renderModelPage({ model, content: officialContent, publicOrigin, indexable }), mime['.html']);
+      return send(res, 200, renderModelPage({ model, content: officialContent, publicOrigin, indexable }), mime['.html'], 'no-store, max-age=0', indexingHeaders(indexable));
     }
 
     const filePath = safePath(req.url || '/');
     if (!filePath) return send(res, 400, 'Bad path');
     try {
-      if ((await stat(filePath)).isDirectory()) return send(res, 200, await renderApp(), mime['.html']);
+      if ((await stat(filePath)).isDirectory()) return send(res, 200, await renderApp(indexable), mime['.html'], 'no-store, max-age=0', indexingHeaders(indexable));
     } catch {
       return send(res, 404, 'Not found');
     }
