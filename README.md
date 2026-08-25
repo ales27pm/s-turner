@@ -74,6 +74,22 @@ Run the static and integration checks with:
 npm run check
 ```
 
+## GitHub Pages demonstration
+
+The complete static demonstration is generated from the canonical server-rendered
+application, not from the legacy six-model scaffold:
+
+```bash
+npm run build:pages
+npm run check:pages
+```
+
+The generated `dist-pages/` tree contains the homepage, the complete catalogue,
+all 44 model sheets, the price guide, Réalisations, and a custom 404 page. It is
+configured for `https://ales27pm.github.io/s-turner/`, remains `noindex`, displays
+a visible 27PM demonstration notice, and never submits contact data. Publish only
+that generated tree from the root of the `gh-pages` branch.
+
 The check starts an isolated server and CRM receiver, validates the rendered
 scripts and HTTP behavior, exercises the budget and intake APIs, verifies the
 custom data directory and webhook payload, then removes all temporary data.

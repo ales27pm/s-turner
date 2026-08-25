@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
+    "build:pages": "node scripts/export-pages.mjs",
+    "check:pages": "node scripts/check-pages-build.mjs",
+    "release:pages": "npm run check && npm run build:pages && npm run check:pages",
     "check": "node --check bootstrap.js && node --check server.mjs && node --check lib/seo-pages.mjs && node --check scripts/runtime-config.mjs && node --check scripts/check-environment.mjs && node --check scripts/check-rendered-html.mjs && node --check scripts/check-official-content.mjs && node --check scripts/sync-official-content.mjs && node --check scripts/manage-macos-service.mjs && node scripts/check-environment.mjs && node scripts/check-official-content.mjs && node scripts/check-rendered-html.mjs && node scripts/check-rendered-html.mjs --public-origin=https://alexiss-imac.tail7ee921.ts.net && node scripts/check-rendered-html.mjs --public-origin=https://maisonsturner.ca && node scripts/check-rendered-html.mjs --fallback-only && node scripts/check-rendered-html.mjs --noindex",
     "content:sync": "node scripts/sync-official-content.mjs",
     "content:check": "node scripts/check-official-content.mjs",

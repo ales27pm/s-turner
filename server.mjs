@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { readFile, stat, mkdir, appendFile } from 'node:fs/promises';
-import { extname, join, normalize } from 'node:path';
+import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants, gzipSync, gunzip } from 'node:zlib';
 import { promisify } from 'node:util';
@@ -770,12 +770,44 @@ const fallbackCss = `
 .turner-honeypot{position:absolute!important;left:-10000px!important;width:1px!important;height:1px!important;overflow:hidden!important}.turner-fallback-models{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin:18px 0 40px}.turner-fallback-card{background:var(--white,#fff);border:1px solid var(--border,#eadfd4);border-radius:8px;overflow:hidden;box-shadow:0 14px 36px rgba(9,31,44,.09)}.turner-fallback-card img{width:100%;height:190px;object-fit:cover}.turner-fallback-card-body{padding:16px}.turner-fallback-card h3{font-family:var(--display-font,Georgia,serif);font-size:1.7rem;margin:.2rem 0}.turner-fallback-card p{color:var(--muted,#64707a);margin:.25rem 0 .8rem}.turner-fallback-tag{display:inline-flex;margin-top:-38px;margin-left:12px;position:relative;z-index:1;background:rgba(9,31,44,.88);color:white;border-radius:999px;padding:7px 10px;font-size:.72rem;font-weight:800}.turner-fallback-specs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}.turner-fallback-specs span{background:var(--cream,#f6f1ea);border-radius:8px;padding:9px;text-align:center;font-size:.78rem}.turner-fallback-actions{display:flex;flex-wrap:wrap;gap:8px}.turner-fallback-actions button,.turner-fallback-actions a{display:inline-flex;align-items:center;justify-content:center;min-height:44px;border:1px solid var(--copper,#bd6740);border-radius:8px;background:white;color:var(--copper,#bd6740);font-weight:800;padding:0 13px;text-decoration:none}.turner-fallback-panel,.turner-fallback-faq{border:1px solid var(--border,#eadfd4);border-radius:8px;background:white;padding:22px;margin-top:14px}.turner-fallback-panel h3{font-family:var(--display-font,Georgia,serif);font-size:2rem;margin:.2rem 0}.turner-fallback-panel ul{list-style:none;padding:0;margin:14px 0 0;display:grid;gap:8px}.turner-fallback-panel li{background:var(--cream,#f6f1ea);border-radius:8px;padding:10px}.turner-fallback-faq details{border:1px solid var(--border,#eadfd4);border-radius:8px;background:white;margin:10px 0;overflow:hidden}.turner-fallback-faq summary{cursor:pointer;font-weight:900;padding:15px 16px}.turner-fallback-faq p{padding:0 16px 16px;margin:0;color:var(--muted,#64707a);line-height:1.5}.turner-toast{position:fixed;z-index:500;left:16px;right:16px;bottom:16px;background:#071b27;color:white;border-radius:8px;padding:13px 16px;text-align:center;box-shadow:0 16px 44px rgba(0,0,0,.24)}html{scroll-behavior:smooth}body{text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased}.hero h1,.title,.section-title,.display{text-wrap:balance}body.turner-compare-visible{padding-bottom:96px}@media(max-width:720px){.turner-fallback-models{grid-template-columns:1fr}.turner-fallback-card img{height:210px}.turner-fallback-actions>*{flex:1 1 100%}body.turner-compare-visible{padding-bottom:128px}}@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}}
 `;
 
-function completionJs() {
+function completionJs(staticDemo = false) {
   const modelsJson = JSON.stringify(fallbackModels).replaceAll('</script', '<\\/script');
   const processStepsJson = JSON.stringify(fallbackProcessSteps).replaceAll('</script', '<\\/script');
   const faqItemsJson = JSON.stringify(fallbackFaqItems).replaceAll('</script', '<\\/script');
   const inclusionGroupsJson = JSON.stringify(fallbackInclusionGroups).replaceAll('</script', '<\\/script');
+  const formSubmissionJs = staticDemo
+    ? `          const message = 'Mode démonstration : aucune donnée n’a été envoyée.';
+          form.reset();
+          if (status) { status.textContent = message; status.dataset.state = 'success'; }
+          toast(message);`
+    : `          form.setAttribute('aria-busy','true');
+          if (status) { status.textContent = 'Envoi de la demande…'; status.dataset.state = 'pending'; }
+          if (button) { button.disabled = true; button.textContent = 'Envoi…'; }
+          try {
+            const response = await fetch('/api/project-intake', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fields: collectForm(form), source: 'contact-form' }) });
+            const result = await response.json().catch(() => ({ok:false,error:'Réponse serveur invalide.'}));
+            if (!response.ok || !result.ok) {
+              const error = new Error((result.errors || []).map(item => item.message).join(' ') || result.error || 'Demande refusée');
+              error.validationErrors = result.errors || [];
+              throw error;
+            }
+            const message = result.message || 'Demande sauvegardée.';
+            form.reset();
+            if (status) { status.textContent = message; status.dataset.state = 'success'; }
+            toast(message);
+            form.dataset.lastIntakeId = result.id;
+          } catch (error) {
+            const message = error.message || 'Impossible de préparer la demande.';
+            const selectors = {fullName:'[name="name"]',email:'[name="email"]',phone:'[name="phone"]',postalCode:'[name="postal"]',model:'[name="model"]',message:'[name="message"]',consent:'[name="consent"]'};
+            (error.validationErrors || []).forEach(item => { const selector=selectors[item.field]; if (selector) form.querySelector(selector)?.setAttribute('aria-invalid','true'); });
+            if (status) { status.textContent = message; status.dataset.state = 'error'; }
+            toast(message);
+          } finally {
+            form.removeAttribute('aria-busy');
+            if (button) { button.disabled = false; button.innerHTML = previous || 'Préparer ma demande <span aria-hidden="true">→</span>'; }
+          }`;
   return `(() => {
+    const staticDemo = ${JSON.stringify(staticDemo)};
     const models = ${modelsJson};
     const processSteps = ${processStepsJson};
     const faqItems = ${faqItemsJson};
@@ -1064,32 +1096,7 @@ function completionJs() {
           const status = $('#contact-status');
           const previous = button?.innerHTML;
           $$('[aria-invalid="true"]',form).forEach(field => field.removeAttribute('aria-invalid'));
-          form.setAttribute('aria-busy','true');
-          if (status) { status.textContent = 'Envoi de la demande…'; status.dataset.state = 'pending'; }
-          if (button) { button.disabled = true; button.textContent = 'Envoi…'; }
-          try {
-            const response = await fetch('/api/project-intake', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fields: collectForm(form), source: 'contact-form' }) });
-            const result = await response.json().catch(() => ({ok:false,error:'Réponse serveur invalide.'}));
-            if (!response.ok || !result.ok) {
-              const error = new Error((result.errors || []).map(item => item.message).join(' ') || result.error || 'Demande refusée');
-              error.validationErrors = result.errors || [];
-              throw error;
-            }
-            const message = result.message || 'Demande sauvegardée.';
-            form.reset();
-            if (status) { status.textContent = message; status.dataset.state = 'success'; }
-            toast(message);
-            form.dataset.lastIntakeId = result.id;
-          } catch (error) {
-            const message = error.message || 'Impossible de préparer la demande.';
-            const selectors = {fullName:'[name="name"]',email:'[name="email"]',phone:'[name="phone"]',postalCode:'[name="postal"]',model:'[name="model"]',message:'[name="message"]',consent:'[name="consent"]'};
-            (error.validationErrors || []).forEach(item => { const selector=selectors[item.field]; if (selector) form.querySelector(selector)?.setAttribute('aria-invalid','true'); });
-            if (status) { status.textContent = message; status.dataset.state = 'error'; }
-            toast(message);
-          } finally {
-            form.removeAttribute('aria-busy');
-            if (button) { button.disabled = false; button.innerHTML = previous || 'Préparer ma demande <span aria-hidden="true">→</span>'; }
-          }
+${formSubmissionJs}
         });
       });
     }
@@ -1148,7 +1155,7 @@ function completionJs() {
   })();`;
 }
 
-async function buildRenderedApp(indexable) {
+async function buildRenderedApp(indexable, staticDemo = false) {
   const [rawHtml, rawCss, rawJs] = await Promise.all([
     gunzipText('payload/index.html.gz'),
     gunzipText('payload/styles.css.gz'),
@@ -1162,22 +1169,23 @@ async function buildRenderedApp(indexable) {
   html = enhanceOfficialContent(enhanceContact(enhanceCompare(html)));
   const css = patchVisualUrls(rawCss);
   const safeJs = fallbackOnly ? '' : patchVisualUrls(patchClientJs(rawJs)).replaceAll('</script>', '<\\/script>');
-  const completeJs = completionJs().replaceAll('</script>', '<\\/script>');
+  const completeJs = completionJs(staticDemo).replaceAll('</script>', '<\\/script>');
   return html
     .replace('</head>', () => `${seoHeadMarkup(indexable)}\n${baselineHeadMarkup()}\n<style>${css}\n${compareCss}\n${fallbackCss}</style></head>`)
     .replace('</body>', () => `${safeJs ? `<script>${safeJs}</script>` : ''}<script>${completeJs}</script></body>`);
 }
 
 const renderedAppPromises = new Map();
-function renderApp(indexable) {
-  if (!renderedAppPromises.has(indexable)) {
-    const promise = buildRenderedApp(indexable).catch(error => {
-      renderedAppPromises.delete(indexable);
+function renderApp(indexable, { staticDemo = false } = {}) {
+  const cacheKey = `${indexable}:${staticDemo}`;
+  if (!renderedAppPromises.has(cacheKey)) {
+    const promise = buildRenderedApp(indexable, staticDemo).catch(error => {
+      renderedAppPromises.delete(cacheKey);
       throw error;
     });
-    renderedAppPromises.set(indexable, promise);
+    renderedAppPromises.set(cacheKey, promise);
   }
-  return renderedAppPromises.get(indexable);
+  return renderedAppPromises.get(cacheKey);
 }
 
 function isCompressible(type) {
@@ -1345,7 +1353,11 @@ function shutdown(signal) {
   server.closeIdleConnections?.();
 }
 
-process.once('SIGTERM', () => shutdown('SIGTERM'));
-process.once('SIGINT', () => shutdown('SIGINT'));
+const invokedAsEntryPoint = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedAsEntryPoint) {
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  server.listen(port, host, () => console.log(`Maisons S. Turner app: http://${host}:${port}`));
+}
 
-server.listen(port, host, () => console.log(`Maisons S. Turner app: http://${host}:${port}`));
+export { officialContent, renderApp };
